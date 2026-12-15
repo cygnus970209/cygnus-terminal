@@ -8,7 +8,7 @@ import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { ask, save } from "@tauri-apps/plugin-dialog";
 import { startDrag } from "@crabnebula/tauri-plugin-drag";
 import FilePanel, { DragPayload, FilePanelHandle } from "./FilePanel";
-import { joinPath } from "../../utils/path";
+import { isWindowsHost, joinPath, localBaseName } from "../../utils/path";
 import TransferDock from "./TransferDock";
 import Toolbar from "./Toolbar";
 import ContextMenu, { MenuItem } from "./ContextMenu";
@@ -323,6 +323,12 @@ export default function SftpView({
         source.sourceSftpId === target.sftpId &&
         source.sourcePath === target.path
       ) {
+        return;
+      }
+
+      // Windows 의 Local 최상위는 드라이브 목록(가상 위치)이라 파일을 받을 수 없다.
+      if (target.mode === "local" && target.path === "/" && isWindowsHost()) {
+        showToast(t("Open a drive first"));
         return;
       }
 
@@ -706,7 +712,7 @@ export default function SftpView({
       // 변환 실패한 항목은 skip 토스트 후 제외.
       const entries: FileEntry[] = [];
       for (const abs of paths) {
-        const name = abs.split("/").pop() || abs;
+        const name = localBaseName(abs);
         try {
           const isDir = await invoke<boolean>("is_local_dir", { path: abs });
           entries.push({

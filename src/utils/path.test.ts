@@ -1,5 +1,107 @@
 import { describe, test, expect } from "vitest";
-import { bumpName, joinPath } from "./path";
+import {
+  bumpName,
+  joinPath,
+  localBaseName,
+  parentPath,
+  pathCrumbs,
+} from "./path";
+
+describe("pathCrumbs", () => {
+  test("POSIX path builds slash-joined steps", () => {
+    expect(pathCrumbs("/home/me")).toEqual([
+      { label: "home", path: "/home" },
+      { label: "me", path: "/home/me" },
+    ]);
+    expect(pathCrumbs("/")).toEqual([]);
+  });
+
+  test("POSIX directory name containing a backslash stays one step", () => {
+    expect(pathCrumbs("/srv/a\\b")).toEqual([
+      { label: "srv", path: "/srv" },
+      { label: "a\\b", path: "/srv/a\\b" },
+    ]);
+  });
+
+  test("Windows drive path starts at the drive root with a trailing backslash", () => {
+    expect(pathCrumbs("C:\\Users\\me")).toEqual([
+      { label: "C:", path: "C:\\" },
+      { label: "Users", path: "C:\\Users" },
+      { label: "me", path: "C:\\Users\\me" },
+    ]);
+    expect(pathCrumbs("D:\\")).toEqual([{ label: "D:", path: "D:\\" }]);
+  });
+
+  test("Windows path with forward or mixed slashes is normalized", () => {
+    expect(pathCrumbs("C:/Users\\me/")).toEqual([
+      { label: "C:", path: "C:\\" },
+      { label: "Users", path: "C:\\Users" },
+      { label: "me", path: "C:\\Users\\me" },
+    ]);
+  });
+
+  test("UNC path keeps server and share together as the root step", () => {
+    expect(pathCrumbs("\\\\nas\\home\\docs")).toEqual([
+      { label: "\\\\nas\\home", path: "\\\\nas\\home\\" },
+      { label: "docs", path: "\\\\nas\\home\\docs" },
+    ]);
+  });
+});
+
+describe("parentPath", () => {
+  test("POSIX", () => {
+    expect(parentPath("/home/me")).toBe("/home");
+    expect(parentPath("/home")).toBe("/");
+    expect(parentPath("/")).toBe("/");
+  });
+
+  test("Windows goes up to the drive root, then to the top level", () => {
+    expect(parentPath("C:\\Users\\me")).toBe("C:\\Users");
+    expect(parentPath("C:\\Users")).toBe("C:\\");
+    expect(parentPath("C:\\")).toBe("/");
+  });
+
+  test("UNC share root goes up to the top level", () => {
+    expect(parentPath("\\\\nas\\home\\docs")).toBe("\\\\nas\\home\\");
+    expect(parentPath("\\\\nas\\home\\")).toBe("/");
+  });
+});
+
+describe("localBaseName", () => {
+  test("Windows drive path uses backslash as separator", () => {
+    expect(localBaseName("D:\\data.json")).toBe("data.json");
+    expect(localBaseName("C:\\Users\\me\\Desktop\\my photo.jpg")).toBe(
+      "my photo.jpg",
+    );
+  });
+
+  test("Windows path with forward or mixed slashes", () => {
+    expect(localBaseName("D:/work/data.json")).toBe("data.json");
+    expect(localBaseName("D:\\work/sub\\data.json")).toBe("data.json");
+  });
+
+  test("Windows UNC path", () => {
+    expect(localBaseName("\\\\server\\share\\dir\\a.txt")).toBe("a.txt");
+  });
+
+  test("Windows folder with trailing separator", () => {
+    expect(localBaseName("D:\\work\\project\\")).toBe("project");
+  });
+
+  test("POSIX path", () => {
+    expect(localBaseName("/Users/me/data.json")).toBe("data.json");
+    expect(localBaseName("/Users/me/project/")).toBe("project");
+  });
+
+  test("POSIX filename containing a backslash is kept whole", () => {
+    expect(localBaseName("/Users/me/a\\b.txt")).toBe("a\\b.txt");
+  });
+
+  test("bare name and root fall back sensibly", () => {
+    expect(localBaseName("data.json")).toBe("data.json");
+    expect(localBaseName("/")).toBe("/");
+  });
+});
 
 describe("bumpName", () => {
   test("adds (1) to a file with extension", () => {

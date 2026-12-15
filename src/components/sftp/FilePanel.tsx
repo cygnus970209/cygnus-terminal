@@ -4,6 +4,7 @@ import { useState, useEffect, useCallback, useRef, useMemo } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { FileEntry } from "../../types/sftp";
 import { formatBytes, formatDate } from "../../utils/format";
+import { isWindowsHost, parentPath, pathCrumbs } from "../../utils/path";
 import "./FilePanel.css";
 
 export interface FilePanelHandle {
@@ -102,9 +103,15 @@ export default function FilePanel({
     if (initialPath) loadDir(initialPath);
   }, [initialPath, sftpId]);
 
+  // Windows 의 Local 패널은 최상위(`/`)가 드라이브 목록이다 (list_local_dir 이 그렇게 돌려준다).
+  // 드라이브 자체는 전송·메뉴 대상이 아니므로 그 위치에서는 선택을 밖으로 내보내지 않는다 —
+  // 실수로 드라이브를 끌어다 놓아 드라이브 전체를 업로드하는 일을 막는다.
+  const windowsLocal = mode === "local" && isWindowsHost();
+  const atDriveList = windowsLocal && currentPath === "/";
+
   const selectedEntries = useMemo(
-    () => entries.filter((e) => selectedPaths.has(e.path)),
-    [entries, selectedPaths],
+    () => (atDriveList ? [] : entries.filter((e) => selectedPaths.has(e.path))),
+    [entries, selectedPaths, atDriveList],
   );
 
   useEffect(() => {
@@ -123,8 +130,7 @@ export default function FilePanel({
   }, [loadDir]);
 
   const goParent = useCallback(() => {
-    const parent = currentPath.replace(/[/\\][^/\\]+[/\\]?$/, "") || "/";
-    navigateTo(parent);
+    navigateTo(parentPath(currentPath));
   }, [currentPath, navigateTo]);
 
   // 선택 관리
@@ -248,6 +254,7 @@ export default function FilePanel({
       e.preventDefault();
       e.stopPropagation();
       onFocus?.();
+      if (atDriveList) return;
       let selection: FileEntry[];
       if (entry && !selectedPaths.has(entry.path)) {
         setSelectedPaths(new Set([entry.path]));
@@ -258,10 +265,11 @@ export default function FilePanel({
       }
       onContextMenu?.(selection, currentPath, { x: e.clientX, y: e.clientY });
     },
-    [onContextMenu, onFocus, selectedPaths, selectedEntries, currentPath],
+    [onContextMenu, onFocus, selectedPaths, selectedEntries, currentPath, atDriveList],
   );
 
-  const pathSegments = currentPath.split(/[/\\]/).filter(Boolean);
+  const crumbs = pathCrumbs(currentPath);
+  const crumbSep = windowsLocal ? "\\" : "/";
 
   return (
     <div
@@ -290,18 +298,17 @@ export default function FilePanel({
       {/* Breadcrumb */}
       <div className="fp-breadcrumb">
         <button className="fp-bc-up" onClick={goParent} title={t("Parent")}>↑</button>
-        <span className="fp-bc-item" onClick={() => navigateTo("/")}>/</span>
-        {pathSegments.map((seg, i) => {
-          const segPath = "/" + pathSegments.slice(0, i + 1).join("/");
-          return (
-            <span key={segPath}>
-              <span className="fp-bc-sep">/</span>
-              <span className="fp-bc-item" onClick={() => navigateTo(segPath)}>
-                {seg}
-              </span>
+        <span className="fp-bc-item" onClick={() => navigateTo("/")}>
+          {windowsLocal ? t("This PC") : "/"}
+        </span>
+        {crumbs.map((crumb) => (
+          <span key={crumb.path}>
+            <span className="fp-bc-sep">{crumbSep}</span>
+            <span className="fp-bc-item" onClick={() => navigateTo(crumb.path)}>
+              {crumb.label}
             </span>
-          );
-        })}
+          </span>
+        ))}
         <button className="fp-refresh" onClick={() => loadDir(currentPath)} title={t("Refresh")}>
           ↻
         </button>
@@ -344,7 +351,7 @@ export default function FilePanel({
                 else onFileAction?.("open", entry);
               }}
               onContextMenu={handleContextMenu(entry)}
-              draggable
+              draggable={!atDriveList}
               onDragStart={(e) => handleRowDragStart(entry, e)}
               onDragOver={entry.is_dir ? handleDirDragOver(entry) : undefined}
               onDragLeave={entry.is_dir ? handleDirDragLeave(entry) : undefined}

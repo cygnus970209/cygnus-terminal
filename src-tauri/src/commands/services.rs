@@ -159,8 +159,50 @@ pub fn drag_temp_path(file_name: String) -> Result<String, String> {
     Ok(target.to_string_lossy().to_string())
 }
 
+/// 드라이브 비트마스크(bit 0 = `A:`)를 드라이브 루트 엔트리 목록으로 바꾼다.
+/// `path` 는 `C:` 가 아니라 `C:\` — `C:` 는 그 드라이브의 "현재 폴더"를 뜻한다.
+#[cfg(any(windows, test))]
+fn drive_roots_from_mask(mask: u32) -> Vec<FileEntry> {
+    (0..26u8)
+        .filter(|&bit| mask & (1u32 << bit) != 0)
+        .map(|bit| {
+            let letter = (b'A' + bit) as char;
+            FileEntry {
+                name: format!("{letter}:"),
+                path: format!("{letter}:\\"),
+                is_dir: true,
+                size: 0,
+                modified: None,
+                permissions: None,
+            }
+        })
+        .collect()
+}
+
+/// 현재 연결된 드라이브 루트 목록. 드라이브마다 접근해 보지 않으므로 빈 CD 드라이브나
+/// 끊긴 네트워크 드라이브가 있어도 멈추지 않는다.
+#[cfg(windows)]
+fn local_drive_roots() -> Vec<FileEntry> {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetLogicalDrives() -> u32;
+    }
+    // SAFETY: 인자도 포인터도 없는 Win32 호출. 실패하면 0 을 돌려주고, 그때는 빈 목록이 된다.
+    let mask = unsafe { GetLogicalDrives() };
+    drive_roots_from_mask(mask)
+}
+
 #[tauri::command]
 pub fn list_local_dir(path: String) -> Result<Vec<FileEntry>, String> {
+    // Windows 에는 모든 드라이브를 아우르는 실제 루트가 없다. Local 패널의 최상위(`/`)는
+    // 드라이브 목록으로 대신해, 거기서 다른 드라이브로 옮겨 갈 수 있게 한다.
+    #[cfg(windows)]
+    {
+        if path == "/" || path == "\\" {
+            return Ok(local_drive_roots());
+        }
+    }
+
     let entries = std::fs::read_dir(&path)
         .map_err(|e| format!("Failed to read directory: {e}"))?;
 
@@ -606,4 +648,34 @@ pub async fn sftp_transfer_clear_completed(
 ) -> Result<(), String> {
     transfer_manager.clear_completed().await;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drive_mask_becomes_drive_root_entries() {
+        // bit 2 = C:, bit 3 = D:, bit 25 = Z:
+        let roots = drive_roots_from_mask(0b1100 | (1 << 25));
+        let listed: Vec<(&str, &str)> = roots
+            .iter()
+            .map(|e| (e.name.as_str(), e.path.as_str()))
+            .collect();
+        assert_eq!(listed, [("C:", "C:\\"), ("D:", "D:\\"), ("Z:", "Z:\\")]);
+        assert!(roots.iter().all(|e| e.is_dir));
+        assert!(drive_roots_from_mask(0).is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn top_level_lists_drives_that_can_be_opened() {
+        let drives = list_local_dir("/".into()).expect("drive list");
+        let system = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
+        let entry = drives
+            .iter()
+            .find(|e| e.name.eq_ignore_ascii_case(&system))
+            .expect("system drive is listed");
+        list_local_dir(entry.path.clone()).expect("drive root opens");
+    }
 }

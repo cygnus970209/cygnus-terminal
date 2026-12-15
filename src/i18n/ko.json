@@ -522,6 +522,8 @@
   "Replace": "덮어쓰기",
   "LOCAL": "로컬",
   "Parent": "상위 폴더",
+  "This PC": "내 PC",
+  "Open a drive first": "먼저 드라이브를 여세요",
   "Size": "크기",
   "Modified": "수정일",
   "Drop to": "파일 놓기:",
