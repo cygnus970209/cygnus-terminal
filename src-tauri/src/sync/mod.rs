@@ -154,7 +154,16 @@ pub(crate) fn compute_diff(
                     total_bytes += local.size;
                 }
                 Some(remote) => {
-                    if local.mtime > remote.mtime || local.size != remote.size {
+                    // 양방향에서는 한 파일에 한 방향만 정한다: 로컬이 더 새로울 때만 올린다.
+                    // 예전에는 크기만 달라도 올려서, 원격이 더 새로운 파일에 upload 와 download 가
+                    // 같이 잡혔고 — 먼저 실행되는 upload 가 원격의 새 내용을 옛 로컬 파일로 덮어썼다.
+                    // (시각이 같고 크기만 다른 경우는 아래 download 쪽이 맡는다.)
+                    let should_upload = if direction == "both" {
+                        local.mtime > remote.mtime
+                    } else {
+                        local.mtime > remote.mtime || local.size != remote.size
+                    };
+                    if should_upload {
                         entries.push(SyncEntry {
                             relative_path: rel.clone(),
                             action: "upload".into(),
@@ -233,6 +242,22 @@ pub async fn compute_sync_plan(
     Ok(compute_diff(&local_files, &remote_files, direction))
 }
 
+/// 동기화 항목의 상대 경로가 선택한 폴더 안에 머무는지.
+///
+/// 상대 경로는 원격 서버가 정한 파일명에서 만들어지고, plan 자체도 프론트를 한 번 거쳐
+/// 돌아온다. `..` 이나 절대 경로가 섞이면 동기화 폴더 밖의 파일을 덮어쓰게 된다.
+/// Windows 에서는 `\` 도 구분자로 읽히므로 `Path` 로 한 번 더 확인한다.
+fn is_safe_relative_path(relative: &str) -> bool {
+    !relative.is_empty()
+        && !relative.contains('\0')
+        && relative
+            .split('/')
+            .all(|part| !part.is_empty() && part != "." && part != "..")
+        && Path::new(relative)
+            .components()
+            .all(|component| matches!(component, std::path::Component::Normal(_)))
+}
+
 /// 동기화 실행
 pub async fn execute_sync(
     sftp: &SftpManager,
@@ -242,6 +267,18 @@ pub async fn execute_sync(
     plan: SyncPlan,
     event_channel: Channel<SyncEvent>,
 ) -> Result<(), String> {
+    // 하나라도 폴더 밖을 가리키면 아무것도 쓰기 전에 전체를 거부한다.
+    if let Some(entry) = plan
+        .entries
+        .iter()
+        .find(|entry| !is_safe_relative_path(&entry.relative_path))
+    {
+        return Err(format!(
+            "Refusing to sync outside the selected folder: {}",
+            entry.relative_path
+        ));
+    }
+
     let total = plan.entries.len() as u32;
     let mut uploaded = 0u32;
     let mut downloaded = 0u32;
@@ -448,10 +485,12 @@ mod tests {
         let local = local_map(&[("foo.txt", 100, 1000)]);
         let remote = remote_map(&[("foo.txt", 150, 1000)]);
         let plan = compute_diff(&local, &remote, "both");
-        // upload 쪽에서도 size 다르면 올림 — 둘 다 후보지만 실제는 diff 반환 결과로.
-        // 최소 download entry 1개 존재 확인.
-        let has_download = plan.entries.iter().any(|e| e.action == "download");
-        assert!(has_download);
+        // 어느 쪽이 새로운지 알 수 없는 경우지만 방향은 하나만 잡는다 (upload 가 같이 잡히면
+        // 먼저 실행돼 원격을 덮어쓴다).
+        assert_eq!(
+            actions(&plan),
+            vec![("foo.txt".into(), "download".into(), "size_changed".into())]
+        );
     }
 
     #[test]
@@ -472,6 +511,76 @@ mod tests {
             .filter(|e| e.action == "upload")
             .collect();
         assert_eq!(uploads.len(), 1);
+    }
+
+    #[test]
+    fn both_remote_newer_with_size_change_only_downloads() {
+        // 데이터 유실 리그레션: 원격이 더 새롭고 크기도 다르면 예전에는 upload 가 같이 잡혀,
+        // 먼저 실행된 upload 가 원격의 새 내용을 옛 로컬 파일로 덮어썼다.
+        let local = local_map(&[("foo.txt", 100, 1000)]);
+        let remote = remote_map(&[("foo.txt", 250, 2000)]);
+        let plan = compute_diff(&local, &remote, "both");
+        assert_eq!(
+            actions(&plan),
+            vec![("foo.txt".into(), "download".into(), "size_changed".into())]
+        );
+    }
+
+    #[test]
+    fn both_local_newer_with_size_change_only_uploads() {
+        let local = local_map(&[("foo.txt", 250, 2000)]);
+        let remote = remote_map(&[("foo.txt", 100, 1000)]);
+        let plan = compute_diff(&local, &remote, "both");
+        assert_eq!(
+            actions(&plan),
+            vec![("foo.txt".into(), "upload".into(), "size_changed".into())]
+        );
+    }
+
+    #[test]
+    fn both_never_plans_two_actions_for_one_file() {
+        // 시각·크기 조합 전부에서 한 파일은 많아야 한 방향으로만 움직인다.
+        for (local_size, local_mtime) in [(100, 1000), (100, 2000), (200, 1000), (200, 2000)] {
+            for (remote_size, remote_mtime) in [(100, 1000), (100, 2000), (200, 1000), (200, 2000)] {
+                let local = local_map(&[("foo.txt", local_size, local_mtime)]);
+                let remote = remote_map(&[("foo.txt", remote_size, remote_mtime)]);
+                let plan = compute_diff(&local, &remote, "both");
+                assert!(
+                    plan.entries.len() <= 1,
+                    "local ({local_size}, {local_mtime}) vs remote ({remote_size}, {remote_mtime}): {:?}",
+                    actions(&plan)
+                );
+            }
+        }
+    }
+
+    // ── is_safe_relative_path ───────────────────────────────────
+
+    #[test]
+    fn relative_paths_inside_the_folder_are_accepted() {
+        assert!(is_safe_relative_path("foo.txt"));
+        assert!(is_safe_relative_path("src/app/main.rs"));
+        assert!(is_safe_relative_path(".env"));
+        assert!(is_safe_relative_path("docs/..notes/a.md"));
+    }
+
+    #[test]
+    fn relative_paths_escaping_the_folder_are_rejected() {
+        assert!(!is_safe_relative_path(""));
+        assert!(!is_safe_relative_path("../outside.txt"));
+        assert!(!is_safe_relative_path("a/../../outside.txt"));
+        assert!(!is_safe_relative_path("/etc/passwd"));
+        assert!(!is_safe_relative_path("a//b"));
+        assert!(!is_safe_relative_path("a/./b"));
+        assert!(!is_safe_relative_path("a\0b"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_separators_and_drives_are_rejected_in_relative_paths() {
+        assert!(!is_safe_relative_path("..\\..\\outside.txt"));
+        assert!(!is_safe_relative_path("C:\\Windows\\win.ini"));
+        assert!(!is_safe_relative_path("\\\\server\\share\\x"));
     }
 
     // ── compute_diff: misc ──────────────────────────────────────

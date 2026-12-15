@@ -37,7 +37,12 @@ async function listLocalRecursive(
 ): Promise<RecursiveEntry[]> {
   const out: RecursiveEntry[] = [];
   async function walk(cur: string, relPrefix: string) {
-    const children = await invoke<FileEntry[]>("list_local_dir", { path: cur });
+    // includeHidden: 패널 목록은 dotfile 을 숨기지만, 폴더를 통째로 올릴 때는 전부 가져와야
+    // 한다. 빠뜨리면 `.env`, `.htaccess` 같은 파일이 알림 없이 업로드에서 누락된다.
+    const children = await invoke<FileEntry[]>("list_local_dir", {
+      path: cur,
+      includeHidden: true,
+    });
     for (const c of children) {
       const rel = relPrefix ? `${relPrefix}/${c.name}` : c.name;
       if (c.is_dir) {

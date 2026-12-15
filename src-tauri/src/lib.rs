@@ -19,6 +19,7 @@ pub mod ssh;
 pub mod sync;
 pub mod tail;
 pub mod telnet;
+mod temp_files;
 pub mod winrm;
 pub mod transfer;
 pub mod vault;
@@ -65,6 +66,8 @@ pub fn run() {
         })
         .on_menu_event(|app, event| app_menu::handle_event(app, event.id().as_ref()))
         .setup(|app| {
+            // 예전 실행이 비정상 종료로 남긴 원격 파일 사본 정리. 시작을 늦추지 않게 따로 돌린다.
+            std::thread::spawn(temp_files::sweep_stale);
             app_menu::install(app.handle(), "en")?;
             let app_data_dir = app
                 .path()
@@ -267,6 +270,15 @@ pub fn run() {
             commands::vault_link_server,
             commands::vault_inject,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while running tauri application")
+        .run(|app, event| {
+            // 편집·드래그용으로 내려받아 둔 원격 파일 사본을 종료할 때 지운다.
+            if matches!(event, tauri::RunEvent::Exit) {
+                if let Some(watcher) = app.try_state::<FileWatcherManager>() {
+                    watcher.discard_synced_copies();
+                }
+                temp_files::remove_own();
+            }
+        });
 }

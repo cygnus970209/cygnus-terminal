@@ -124,9 +124,9 @@ pub fn local_exists(path: String) -> bool {
     std::path::Path::new(&path).exists()
 }
 
-/// Return a temp path under cygnus-drag-out/ where SFTP files can be staged before
-/// being picked up by a system drag. The directory is created on demand. macOS
-/// cleans temp dir across reboots, so leftover files don't accumulate long.
+/// Return a temp path under this process's cygnus-drag-out/ folder where SFTP files can
+/// be staged before being picked up by a system drag. The directory is created on demand
+/// and removed when the app exits (see `temp_files`).
 ///
 /// SECURITY: file_name 은 악의적 SFTP 서버가 정할 수 있는 값이다 (디렉토리 엔트리명).
 /// `..` 이나 구분자 포함 시 temp dir 밖으로 나가는 path traversal 이 가능하므로 차단.
@@ -142,7 +142,7 @@ pub fn drag_temp_path(file_name: String) -> Result<String, String> {
     {
         return Err("Invalid file name".into());
     }
-    let dir = std::env::temp_dir().join("cygnus-drag-out");
+    let dir = crate::temp_files::process_dir(crate::temp_files::DRAG_OUT);
     std::fs::create_dir_all(&dir).map_err(|e| format!("Failed to create temp dir: {e}"))?;
     let target = dir.join(trimmed);
     // 결과 경로가 실제로 dir 아래에 있는지 최종 검증 (symlink/상대경로 혼합 방지).
@@ -192,8 +192,13 @@ fn local_drive_roots() -> Vec<FileEntry> {
     drive_roots_from_mask(mask)
 }
 
+/// `include_hidden` 을 주지 않으면 `.` 으로 시작하는 항목을 뺀다 (Local 패널 표시용 기본값).
+/// 폴더 업로드처럼 "그 폴더의 전부"가 필요한 호출자는 `true` 로 받아야 한다 — 그러지 않으면
+/// `.env`, `.htaccess` 같은 파일이 알림 없이 전송에서 빠진다.
 #[tauri::command]
-pub fn list_local_dir(path: String) -> Result<Vec<FileEntry>, String> {
+pub fn list_local_dir(path: String, include_hidden: Option<bool>) -> Result<Vec<FileEntry>, String> {
+    let include_hidden = include_hidden.unwrap_or(false);
+
     // Windows 에는 모든 드라이브를 아우르는 실제 루트가 없다. Local 패널의 최상위(`/`)는
     // 드라이브 목록으로 대신해, 거기서 다른 드라이브로 옮겨 갈 수 있게 한다.
     #[cfg(windows)]
@@ -209,8 +214,8 @@ pub fn list_local_dir(path: String) -> Result<Vec<FileEntry>, String> {
     let mut result = Vec::new();
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
-        if name.starts_with('.') {
-            continue; // 숨김 파일 제외
+        if !include_hidden && name.starts_with('.') {
+            continue;
         }
         let metadata = entry.metadata().map_err(|e| format!("{e}"))?;
         let file_path = entry.path().to_string_lossy().to_string();
@@ -245,7 +250,7 @@ pub async fn sftp_open(
     ssh_manager: State<'_, SshManager>,
     sftp_manager: State<'_, SftpManager>,
 ) -> Result<String, String> {
-    let sftp_id = format!("sftp-{}", session_id);
+    let sftp_id = crate::sftp::sftp_id_for_session(&session_id);
 
     // 이미 열려있으면 재사용
     if sftp_manager.exists(&sftp_id).await {
@@ -390,7 +395,11 @@ pub async fn sftp_upload_bytes(
 pub async fn sftp_close(
     sftp_id: String,
     sftp_manager: State<'_, SftpManager>,
+    watcher_manager: State<'_, FileWatcherManager>,
 ) -> Result<(), String> {
+    // 세션이 닫히면 편집기 자동 업로드는 갈 곳이 없다. 닫기 전에 남은 저장을 마저 올리고
+    // 내려받아 둔 원격 파일 사본을 지운다 (올리지 못한 사본은 남는다).
+    watcher_manager.stop_all_for_sftp(&sftp_id).await;
     sftp_manager.close(&sftp_id).await;
     Ok(())
 }
@@ -670,12 +679,51 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn top_level_lists_drives_that_can_be_opened() {
-        let drives = list_local_dir("/".into()).expect("drive list");
+        let drives = list_local_dir("/".into(), None).expect("drive list");
         let system = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
         let entry = drives
             .iter()
             .find(|e| e.name.eq_ignore_ascii_case(&system))
             .expect("system drive is listed");
-        list_local_dir(entry.path.clone()).expect("drive root opens");
+        list_local_dir(entry.path.clone(), None).expect("drive root opens");
+    }
+
+    /// 테스트마다 따로 쓰는 임시 폴더. 끝나면 지운다.
+    struct Scratch(std::path::PathBuf);
+
+    impl Scratch {
+        fn new() -> Self {
+            let dir = std::env::temp_dir().join(format!("cygnus-test-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).expect("create scratch dir");
+            Self(dir)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn hidden_entries_are_listed_only_on_request() {
+        let scratch = Scratch::new();
+        std::fs::write(scratch.0.join(".env"), "SECRET=1").unwrap();
+        std::fs::write(scratch.0.join("app.js"), "").unwrap();
+        std::fs::create_dir(scratch.0.join(".github")).unwrap();
+        let path = scratch.0.to_string_lossy().to_string();
+
+        let names = |include_hidden| -> Vec<String> {
+            list_local_dir(path.clone(), include_hidden)
+                .expect("list scratch dir")
+                .into_iter()
+                .map(|entry| entry.name)
+                .collect()
+        };
+
+        // 패널 표시용 기본값: dotfile 은 숨긴다.
+        assert_eq!(names(None), ["app.js"]);
+        // 폴더 업로드용: 전부 나온다 (폴더 먼저, 그다음 이름순).
+        assert_eq!(names(Some(true)), [".github", ".env", "app.js"]);
     }
 }

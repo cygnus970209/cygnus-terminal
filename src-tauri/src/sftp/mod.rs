@@ -24,6 +24,29 @@ pub fn sort_file_entries(entries: &mut [FileEntry]) {
     });
 }
 
+/// SSH 세션 위에 여는 SFTP 세션의 id. 세션마다 하나만 열어 같이 쓴다.
+pub fn sftp_id_for_session(session_id: &str) -> String {
+    format!("sftp-{session_id}")
+}
+
+/// 서버가 보낸 디렉토리 엔트리 이름을 "한 단계짜리 이름"으로 써도 되는지.
+///
+/// 이름은 서버가 마음대로 정할 수 있는 값이다. `../x` 처럼 구분자가 섞인 이름을 그대로
+/// 받아 주면, 그 이름으로 경로를 조립하는 쪽(폴더 다운로드·동기화)이 대상 폴더 밖을 가리킨다.
+/// `\` 는 POSIX 서버에서 정상적인 파일명 문자라 여기서 막지 않는다 — Windows 로컬 경로로
+/// 바뀌는 지점은 [`has_parent_component`] 가 따로 막는다.
+pub fn is_safe_entry_name(name: &str) -> bool {
+    !name.is_empty() && name != "." && name != ".." && !name.contains('/') && !name.contains('\0')
+}
+
+/// 로컬 경로에 `..` 요소가 있는지. Windows 에서는 `\` 도 구분자라 원격 파일명 `..\..\x` 가
+/// 그대로 상위 폴더 탈출이 된다. 원격에서 받은 이름으로 만든 로컬 경로는 쓰기 전에 이걸로 거른다.
+pub fn has_parent_component(path: &str) -> bool {
+    std::path::Path::new(path)
+        .components()
+        .any(|component| matches!(component, std::path::Component::ParentDir))
+}
+
 #[derive(Clone)]
 pub struct SftpManager {
     /// `Arc<SftpSession>` 로 저장 — SftpSession 자체는 Clone 이 아니지만, Arc 로
@@ -78,7 +101,7 @@ impl SftpManager {
         let mut result = Vec::new();
         for entry in entries {
             let name = entry.file_name();
-            if name == "." || name == ".." {
+            if !is_safe_entry_name(&name) {
                 continue;
             }
             let file_path = if path.ends_with('/') {
@@ -120,10 +143,23 @@ impl SftpManager {
         path: &str,
         data: &[u8],
     ) -> Result<(), String> {
+        use tokio::io::AsyncWriteExt;
+
         let sftp = self.get_session(sftp_id).await?;
-        sftp.write(path, data)
+        // `SftpSession::write` 는 WRITE 플래그만으로 연다. 없는 파일은 만들지 못하고, 기존
+        // 파일이 더 길면 뒤쪽에 옛 내용이 그대로 남는다 (짧게 고쳐 저장한 설정 파일이 깨짐).
+        // 그래서 CREATE | TRUNCATE 로 직접 열어 쓴다.
+        let mut file = sftp
+            .create(path)
             .await
-            .map_err(|e| format!("Failed to write file: {e}"))
+            .map_err(|e| format!("Failed to open for write: {e}"))?;
+        file.write_all(data)
+            .await
+            .map_err(|e| format!("Failed to write file: {e}"))?;
+        // drop 에 맡기면 close 결과가 버려진다. 서버가 close 에서 돌려주는 오류까지 확인한다.
+        file.shutdown()
+            .await
+            .map_err(|e| format!("Failed to close file: {e}"))
     }
 
     pub async fn delete(&self, sftp_id: &str, path: &str, is_dir: bool) -> Result<(), String> {
@@ -176,6 +212,15 @@ impl SftpManager {
             .await
             .map_err(|e| format!("Failed to get file metadata: {e}"))?;
         Ok(metadata.size.unwrap_or(0))
+    }
+
+    /// 경로가 있는지. 서버가 "없다"고 분명히 답한 경우에만 `Ok(false)` 이고, 권한 오류나
+    /// 끊긴 연결은 `Err` 로 구분된다 — "없었으니 지워도 된다" 같은 판단에 쓰이기 때문.
+    pub async fn path_exists(&self, sftp_id: &str, path: &str) -> Result<bool, String> {
+        let sftp = self.get_session(sftp_id).await?;
+        sftp.try_exists(path)
+            .await
+            .map_err(|e| format!("Failed to check path: {e}"))
     }
 
     /// Open a remote file for reading. Returns a handle implementing AsyncRead + AsyncSeek
@@ -244,10 +289,6 @@ impl SftpManager {
         Ok(total)
     }
 
-    pub fn clone_sessions(&self) -> Arc<Mutex<HashMap<String, Arc<SftpSession>>>> {
-        Arc::clone(&self.sessions)
-    }
-
     pub async fn close(&self, sftp_id: &str) {
         let mut sessions = self.sessions.lock().await;
         if let Some(sftp) = sessions.remove(sftp_id) {
@@ -257,5 +298,49 @@ impl SftpManager {
                 let _ = inner.close().await;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn entry_names_from_the_server_must_be_a_single_component() {
+        assert!(is_safe_entry_name("notes.txt"));
+        assert!(is_safe_entry_name(".env"));
+        assert!(is_safe_entry_name("..hidden"));
+        // POSIX 서버에서는 `\` 가 들어간 이름도 평범한 파일이다.
+        assert!(is_safe_entry_name("a\\b.txt"));
+
+        assert!(!is_safe_entry_name(""));
+        assert!(!is_safe_entry_name("."));
+        assert!(!is_safe_entry_name(".."));
+        assert!(!is_safe_entry_name("../../.ssh/authorized_keys"));
+        assert!(!is_safe_entry_name("dir/file"));
+        assert!(!is_safe_entry_name("/etc/passwd"));
+        assert!(!is_safe_entry_name("a\0b"));
+    }
+
+    #[test]
+    fn parent_components_are_detected_in_local_paths() {
+        assert!(has_parent_component("/home/me/downloads/../../.ssh/authorized_keys"));
+        assert!(has_parent_component("../x"));
+        assert!(!has_parent_component("/home/me/downloads/report.txt"));
+        assert!(!has_parent_component("/home/me/..hidden/file"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn backslash_parent_components_are_detected_on_windows() {
+        // 원격 파일명 `..\..\evil.bat` 를 `대상폴더/이름` 으로 붙인 결과.
+        assert!(has_parent_component("C:\\Users\\me\\Downloads/..\\..\\evil.bat"));
+        assert!(!has_parent_component("C:\\Users\\me\\Downloads/report.txt"));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn backslash_is_an_ordinary_character_off_windows() {
+        assert!(!has_parent_component("/home/me/downloads/..\\..\\x"));
     }
 }

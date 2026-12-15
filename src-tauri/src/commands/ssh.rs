@@ -89,6 +89,16 @@ pub async fn resize_ssh(
 pub async fn close_ssh(
     session_id: String,
     ssh_manager: State<'_, SshManager>,
+    watcher_manager: State<'_, crate::watcher::FileWatcherManager>,
 ) -> Result<(), String> {
+    // 편집기에서 저장한 내용이 아직 올라가는 중일 수 있다. 업로드는 원격 파일을 비우고
+    // 시작하므로, 여기서 연결을 끊으면 서버에 빈 파일이나 잘린 파일이 남는다. 마저 올린 뒤
+    // 끊는다 (열어 둔 파일이 없으면 바로 지나간다). 멈춘 서버를 끝없이 기다리지는 않는다.
+    let sftp_id = crate::sftp::sftp_id_for_session(&session_id);
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        watcher_manager.stop_all_for_sftp(&sftp_id),
+    )
+    .await;
     ssh_manager.close_session(&session_id).await
 }
